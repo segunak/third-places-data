@@ -93,7 +93,7 @@ async function collect(items, { seen = [], resolve, page = '<div data-n-a-sg="si
   return { ...output, log, requests, warnings };
 }
 
-function redditApi(reply = () => { throw new Error('Unexpected Reddit request'); }) {
+function redditApi(reply = () => { throw new Error('Unexpected Google Alerts feed request'); }) {
   const disk = memoryFs({ '/tmp/gh-aw/repo-memory/third-place-alerts/reddit/seen.json': '{"items":[]}' });
   new vm.Script(redditScripts[0]).runInNewContext({
     require: (name) => {
@@ -120,13 +120,14 @@ function redditApi(reply = () => { throw new Error('Unexpected Reddit request');
     console: { warn: () => {} },
     fetch: async (value) => {
       const url = new URL(value);
-      assert.equal(url.hostname, 'www.reddit.com');
+      assert.equal(url.hostname, 'www.google.com');
+      assert.match(url.pathname, /^\/alerts\/feeds\//);
       requests.push(url);
       return reply(url);
     }
   });
   const definitions = redditCollector.slice(0, redditCollector.lastIndexOf('main().catch'));
-  const api = new vm.Script(`${definitions}\n({ findBrandMentions, normalizePost, normalizeComment, isSeen, collectBrandMentions, main, log })`)
+  const api = new vm.Script(`${definitions}\n({ alertFeeds, findBrandMentions, unwrapRedditUrl, parseAlertEntry, isSeen, collectAlertFeed, main, log })`)
     .runInContext(context, { timeout: 5000 });
   return { api, disk, requests };
 }
@@ -263,11 +264,27 @@ test('publisher links render in both email parts and Reddit behavior is unchange
   assert.equal(reddit.outputs.send, 'true');
 });
 
-test('Reddit mention matching checks exact names, website hosts, and app identities', () => {
+test('Reddit Google Alerts feeds include Title Case titles and expected scopes', () => {
+  const { api } = redditApi();
+  assert.equal(api.alertFeeds.length, 4);
+  assert.deepEqual(Array.from(api.alertFeeds, (item) => [item.family, item.title, item.scope]), [
+    ['brand-mentions', 'Charlotte Third Places Brand, Website, and App Mentions', 'sitewide'],
+    ['third-places-study-social', 'Charlotte Third Places, Study Spots, Remote Work, and Social Leads', 'r/Charlotte'],
+    ['coffee-tea-bakery-books', 'Charlotte Coffee, Cafes, Tea, Bakeries, and Bookstores', 'r/Charlotte'],
+    ['hangouts-games-markets-openings', 'Charlotte Hangouts, Games, Markets, Patios, and Openings', 'r/Charlotte']
+  ]);
+  for (const item of api.alertFeeds) {
+    assert.match(item.url, /^https:\/\/www\.google\.com\/alerts\/feeds\/07617352116188862934\/\d+$/);
+  }
+});
+
+test('Reddit mention matching checks exact names, website hosts, app identities, and Google highlight tags', () => {
   const { api } = redditApi();
   for (const [value, type] of [
     ['Have you tried CHARLOTTE **THIRD PLACES**?', 'name'],
+    ['&lt;b&gt;Charlotte&lt;/b&gt; &lt;b&gt;Third Places&lt;/b&gt; is helpful', 'name'],
     ['https://www.charlottethirdplaces.com/places/one?source=reddit', 'website'],
+    ['https://www.&lt;b&gt;charlottethirdplaces&lt;/b&gt;.com/map', 'website'],
     ['www.charlottethirdplaces.com/collections/reading', 'website'],
     ['charlottethirdplaces.com.', 'website'],
     ['https://apps.apple.com/gb/app/third-places/id6762573563?platform=iphone', 'ios-app'],
@@ -287,87 +304,90 @@ test('Reddit mention matching checks exact names, website hosts, and app identit
   }
 });
 
-test('Reddit collects global link posts and local comments ahead of ordinary leads', async () => {
-  const created = Math.floor(Date.now() / 1000);
-  const targets = [
-    { title: 'Useful resource', url_overridden_by_dest: 'https://www.charlottethirdplaces.com/places/one' },
-    { title: 'Try this app', url: 'https://apps.apple.com/us/app/third-places/id6762573563' },
-    { title: 'An Android option', url: 'https://play.google.com/store/apps/details?id=com.charlottethirdplaces.app' },
-    { title: 'Charlotte Third Places feedback', selftext: 'The latest change did not work for me.' }
-  ].map((data, index) => ({ kind: 't3', data: {
-    ...data, id: `mention${index}`, name: `t3_mention${index}`,
-    permalink: `/r/webdev/comments/mention${index}/example/`, created_utc: created - 3 * 86400
-  } }));
-  const leads = Array.from({ length: 205 }, (_value, index) => ({ kind: 't3', data: {
-    id: `lead${index}`, name: `t3_lead${index}`, title: `Ordinary post ${index}`,
-    permalink: `/r/Charlotte/comments/lead${index}/example/`, created_utc: created
-  } }));
+test('Reddit collects Google Alerts brand mentions across Reddit ahead of r/Charlotte leads and unwraps Google links', async () => {
+  const published = new Date(Date.now() - 2 * 86400000).toISOString();
+  const alertUrl = (target) => `https://www.google.com/url?rct=j&amp;sa=t&amp;url=${encodeURIComponent(target)}&amp;ct=ga`;
+  const entry = (id, target, title, content, date = published) => (
+    `<entry><id>tag:google.com,2013:googlealerts/feed:${id}</id><title type="html">${title}</title>`
+    + `<link href="${alertUrl(target)}"/><published>${date}</published><updated>${date}</updated>`
+    + `<content type="html">${content}</content></entry>`
+  );
+  const atom = (entries) => `<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom">${entries.join('')}</feed>`;
+
+  const leads = Array.from({ length: 205 }, (_value, index) => entry(
+    `lead-${index}`,
+    `https://old.reddit.com/r/Charlotte/comments/lead${index}/coffee_post/?utm_source=share&rdt=123`,
+    `Best &lt;b&gt;coffee&lt;/b&gt; post ${index}`,
+    'Looking for a good latte in South End.'
+  ));
+
   const { api, disk, requests } = redditApi((url) => {
-    if (url.pathname === '/search.json') {
-      assert.equal(url.searchParams.get('restrict_sr'), null);
-      assert.equal(url.searchParams.get('t'), 'week');
-      return response(JSON.stringify({ data: { children: targets, after: null } }));
+    if (url.pathname.endsWith('/12395306333397871062')) {
+      return response(atom([
+        entry('m0', 'https://www.reddit.com/r/webdev/comments/mention0/example/', 'Useful resource', '&lt;a href=&quot;https://www.charlottethirdplaces.com/places/one&quot;&gt;site&lt;/a&gt;'),
+        entry('m1', 'https://www.reddit.com/r/NorthCarolina/comments/mention1/example/c1/', 'Try this app', 'https://apps.apple.com/us/app/third-places/id6762573563'),
+        entry('m2', 'https://www.reddit.com/r/Charlotte/comments/mention2/comment/c2/', 'An Android option', 'https://play.google.com/store/apps/details?id=com.charlottethirdplaces.app'),
+        entry('m3', 'https://www.reddit.com/r/Charlotte/comments/mention3/example/', '&lt;b&gt;Charlotte Third Places&lt;/b&gt; feedback', 'The latest change did not work for me.'),
+        entry('translated', 'https://www.reddit.com/r/Charlotte/comments/mention4/example/?tl=es', 'Charlotte Third Places', 'charlottethirdplaces.com')
+      ]));
     }
-    if (url.pathname === '/r/Charlotte/comments.json') {
-      return response(JSON.stringify({ data: { after: null, children: [
-        { kind: 't1', data: {
-          id: 'localmention', name: 't1_localmention', link_id: 't3_oldthread',
-          link_title: 'An unrelated old thread', body: 'https://charlottethirdplaces.com/map',
-          permalink: '/r/Charlotte/comments/oldthread/example/localmention/', created_utc: created - 3 * 86400
-        } },
-        { kind: 't1', data: {
-          id: 'thanks', name: 't1_thanks', link_id: 't3_brandthread',
-          link_title: 'Charlotte Third Places', body: 'Thank you!',
-          permalink: '/r/Charlotte/comments/brandthread/example/thanks/', created_utc: created
-        } }
-      ] } }));
+    if (url.pathname.endsWith('/12112252226718873439')) {
+      return response(atom([
+        ...leads,
+        entry('wrong-sub', 'https://www.reddit.com/r/Raleigh/comments/ral1/coffee/', 'Raleigh coffee', 'Best coffee in Raleigh'),
+        entry('thanks', 'https://www.reddit.com/r/Charlotte/comments/brandthread/example/thanks/', 'Charlotte Third Places', 'Thank you!')
+      ]));
     }
-    if (url.pathname === '/r/Charlotte/new.json') {
-      const start = Number(url.searchParams.get('after') || 0);
-      const children = leads.slice(start, start + 100);
-      return response(JSON.stringify({ data: { children, after: start + 100 < leads.length ? String(start + 100) : null } }));
-    }
-    assert.equal(url.pathname, '/r/Charlotte/search.json');
-    return response('{"data":{"children":[],"after":null}}');
+    return response(atom([]));
   });
+
   await api.main();
   const output = JSON.parse(disk.files.get('/tmp/gh-aw/agent/reddit-candidates.json'));
   assert.equal(output.error, undefined);
+  assert.equal(requests.length, 4);
+  assert.equal(api.log.feeds_succeeded, 4);
+  assert.equal(api.log.feeds_failed, 0);
   assert.equal(output.candidates.length, 200);
-  assert.deepEqual(output.candidates.slice(0, 5).map((item) => item.id).sort(), [
-    't1_localmention', 't3_mention0', 't3_mention1', 't3_mention2', 't3_mention3'
+  assert.equal(output.candidates.slice(0, 4).every((item) => item.mention_matches.length > 0), true);
+  assert.deepEqual(output.candidates.slice(0, 4).map((item) => item.permalink).sort(), [
+    'https://www.reddit.com/r/Charlotte/comments/mention2/comment/c2/',
+    'https://www.reddit.com/r/Charlotte/comments/mention3/example/',
+    'https://www.reddit.com/r/NorthCarolina/comments/mention1/example/c1/',
+    'https://www.reddit.com/r/webdev/comments/mention0/example/'
   ]);
-  assert.ok(output.candidates.slice(0, 5).every((item) => item.mention_matches.length > 0));
-  assert.equal(output.candidates.some((item) => item.id === 't1_thanks'), false);
-  assert.equal(output.candidates.find((item) => item.id === 't3_mention0').outbound_url, targets[0].data.url_overridden_by_dest);
-  assert.ok(requests.some((url) => url.pathname === '/r/Charlotte/comments.json'));
+  assert.equal(output.candidates.find((item) => item.post_id === 'mention0').outbound_url, 'https://www.charlottethirdplaces.com/places/one');
+  assert.equal(output.candidates.some((item) => item.permalink.includes('Raleigh')), false);
+  assert.equal(output.candidates.some((item) => item.post_id === 'mention4'), false);
+  const thanksComment = output.candidates.find((item) => item.comment_id === 'thanks');
+  assert.ok(thanksComment);
+  assert.equal(thanksComment.mention_matches.length, 0);
 });
 
-test('Reddit mentions deduplicate by item identity rather than identical wording', () => {
+test('Reddit mentions deduplicate by item identity and allow later mention comments on seen threads', () => {
   const { api } = redditApi();
-  const post = (id, text) => api.normalizePost({ name: id, title: 'Useful resource', selftext: text, permalink: `/r/Charlotte/comments/${id}/example/` }, 'test', 'search-json', 'test');
-  const first = post('t3_first', 'https://charlottethirdplaces.com/');
-  const second = post('t3_second', 'https://charlottethirdplaces.com/');
+  const brandFeed = api.alertFeeds[0];
+  const coffeeFeed = api.alertFeeds[2];
+  const published = new Date().toISOString();
+  const makeXml = (id, url, title, content) => (
+    `<entry><id>${id}</id><title type="html">${title}</title><link href="${url}"/>`
+    + `<published>${published}</published><content type="html">${content}</content></entry>`
+  );
+
+  const first = api.parseAlertEntry(makeXml('id-1', 'https://www.reddit.com/r/Charlotte/comments/p1/example/', 'Useful resource', 'https://charlottethirdplaces.com/'), brandFeed);
+  const second = api.parseAlertEntry(makeXml('id-2', 'https://www.reddit.com/r/Charlotte/comments/p2/example/', 'Useful resource', 'https://charlottethirdplaces.com/'), brandFeed);
   assert.equal(api.isSeen(second, [first]), false);
   assert.equal(api.isSeen(first, [first]), true);
-  assert.equal(api.isSeen(post('t3_fourth', 'Ordinary text'), [post('t3_third', 'Ordinary text')]), true);
-});
 
-test('Reddit mention RSS fallbacks preserve URL evidence without matching a comment parent title', async () => {
-  const updated = new Date(Date.now() - 3 * 86400000).toISOString();
-  const entry = (title, text, id) => `<entry><title>${title}</title><link href="https://www.reddit.com/r/Charlotte/comments/example/thread/${id}/"/><updated>${updated}</updated><content type="html">${text}</content></entry>`;
-  const { api } = redditApi((url) => {
-    if (url.pathname.endsWith('.json')) return response('Denied', 403);
-    if (url.pathname === '/search.rss') {
-      return response(`<feed>${entry('Useful resource', '&lt;a href=&quot;https://charlottethirdplaces.com/map&quot;&gt;link&lt;/a&gt;', 'post')}</feed>`);
-    }
-    assert.equal(url.pathname, '/r/Charlotte/comments.rss');
-    return response(`<feed>${entry('Charlotte Third Places', 'Thanks!', 'thanks')}${entry('An unrelated thread', 'https://play.google.com/store/apps/details?id=com.charlottethirdplaces.app', 'comment')}</feed>`);
-  });
-  const mentions = await api.collectBrandMentions();
-  assert.equal(mentions.length, 2);
-  assert.deepEqual(Array.from(mentions, (item) => item.mention_matches[0].type).sort(), ['android-app', 'website']);
-  assert.equal(api.log.errors.length, 2);
+  const ordinaryOne = api.parseAlertEntry(makeXml('id-3', 'https://www.reddit.com/r/Charlotte/comments/p3/example/', 'Coffee question', 'Ordinary text'), coffeeFeed);
+  const ordinaryTwo = api.parseAlertEntry(makeXml('id-4', 'https://www.reddit.com/r/Charlotte/comments/p4/example/', 'Coffee question', 'Ordinary text'), coffeeFeed);
+  assert.equal(api.isSeen(ordinaryTwo, [ordinaryOne]), true);
+
+  const laterMentionOnSeenThread = api.parseAlertEntry(
+    makeXml('id-5', 'https://www.reddit.com/r/Charlotte/comments/p3/example/', 'Coffee question', 'Try charlottethirdplaces.com!'),
+    brandFeed
+  );
+  assert.equal(api.isSeen(laterMentionOnSeenThread, [ordinaryOne]), false);
+  assert.equal(api.isSeen(laterMentionOnSeenThread, [laterMentionOnSeenThread]), true);
 });
 
 test('Reddit mention emails keep the Google Play link', async () => {
